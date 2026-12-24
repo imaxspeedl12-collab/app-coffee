@@ -1,0 +1,848 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Knote Coffee Cart POS — Đồng bộ 4G</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { -webkit-tap-highlight-color: transparent; font-family: system-ui, -apple-system, sans-serif; }
+  </style>
+</head>
+<body class="bg-slate-100 text-slate-900 min-h-screen pb-20">
+  <div id="app" class="max-w-xl mx-auto min-h-screen bg-slate-50 shadow-xl flex flex-col"></div>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+    import {
+      getDatabase, ref, set, onValue, runTransaction
+    } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+
+    const FIREBASE_CONFIG = {
+      apiKey: "AIzaSyDKzt6YGVfcuJ04_CVXLz6QUuEQzxkQBXI",
+      authDomain: "coffee-pos-7080e.firebaseapp.com",
+      databaseURL: "https://coffee-pos-7080e-default-rtdb.asia-southeast1.firebasedatabase.app",
+      projectId: "coffee-pos-7080e"
+    };
+
+    const STORAGE_KEY = 'knote_coffee_cart_pos_v3';
+    const hasFirebase = Boolean(FIREBASE_CONFIG.databaseURL && FIREBASE_CONFIG.databaseURL.startsWith('http'));
+
+    let db = null;
+    if (hasFirebase) {
+      const app = initializeApp(FIREBASE_CONFIG);
+      db = getDatabase(app);
+    }
+
+    const DEFAULT_STATE = {
+      currentUser: null,
+      selectedCartId: 'all',
+      activeTab: 'pos',
+      carts: [
+        { id: 'cart-1', name: 'Xe 01 — Ngã tư Thủ Đức' },
+        { id: 'cart-2', name: 'Xe 02 — Công viên Gia Định' }
+      ],
+      users: [
+        { id: 'u-admin', name: 'Chủ quán', phone: '0900000001', password: '123', role: 'admin', cartId: 'all' },
+        { id: 'u-mgr', name: 'Quản lý Xe 01', phone: '0900000002', password: '123', role: 'manager', cartId: 'cart-1' },
+        { id: 'u-staff', name: 'Nhân viên Xe 01', phone: '0900000003', password: '123', role: 'staff', cartId: 'cart-1' }
+      ],
+      materials: [
+        { id: 'm-matcha', name: 'Bột Matcha', unit: 'g', unitCost: 1166, mainStock: 1000, cartStock: { 'cart-1': 300, 'cart-2': 250 } },
+        { id: 'm-milk', name: 'Sữa tươi', unit: 'ml', unitCost: 29.5, mainStock: 10000, cartStock: { 'cart-1': 3000, 'cart-2': 2500 } },
+        { id: 'm-cheese', name: 'Kem cheese', unit: 'g', unitCost: 180, mainStock: 2000, cartStock: { 'cart-1': 600, 'cart-2': 500 } },
+        { id: 'm-cup', name: 'Ly nhựa U 500ml', unit: 'cái', unitCost: 950, mainStock: 1000, cartStock: { 'cart-1': 200, 'cart-2': 200 } }
+      ],
+      toppings: [
+        { id: 't-cheese', name: 'Kem cheese', price: 7000, cost: 3600, recipe: [{ materialId: 'm-cheese', qty: 20 }] },
+        { id: 't-shot', name: 'Thêm shot cà phê', price: 8000, cost: 2500, recipe: [] }
+      ],
+      menu: [
+        {
+          id: 'p-matcha',
+          name: 'Matcha Latte',
+          price: 35000,
+          manualCost: null,
+          recipe: [
+            { materialId: 'm-matcha', qty: 4 },
+            { materialId: 'm-milk', qty: 100 },
+            { materialId: 'm-cup', qty: 1 }
+          ]
+        },
+        {
+          id: 'p-coffee',
+          name: 'Cà phê sữa đá',
+          price: 25000,
+          manualCost: 7500,
+          recipe: [{ materialId: 'm-cup', qty: 1 }]
+        }
+      ],
+      cart: [],
+      discount: 0,
+      surcharge: 0,
+      priceNote: '',
+      paymentMethod: 'cash',
+      orders: [],
+      deletedLogs: [],
+      shiftClosings: [],
+      expenses: [],
+      searchQuery: '',
+      modalOrderItem: null
+    };
+
+    function loadLocal() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return structuredClone(DEFAULT_STATE);
+        return { ...structuredClone(DEFAULT_STATE), ...JSON.parse(raw) };
+      } catch {
+        return structuredClone(DEFAULT_STATE);
+      }
+    }
+
+    let state = loadLocal();
+
+    function saveLocal() {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    }
+
+    async function syncSharedCatalog() {
+      saveLocal();
+      if (!db) return;
+      await Promise.all([
+        set(ref(db, 'pos/carts'), state.carts),
+        set(ref(db, 'pos/users'), state.users),
+        set(ref(db, 'pos/materials'), state.materials),
+        set(ref(db, 'pos/toppings'), state.toppings),
+        set(ref(db, 'pos/menu'), state.menu),
+        set(ref(db, 'pos/expenses'), state.expenses),
+        set(ref(db, 'pos/deletedLogs'), state.deletedLogs),
+        set(ref(db, 'pos/shiftClosings'), state.shiftClosings)
+      ]);
+    }
+
+    function startRealtimeListeners() {
+      if (!db) return;
+
+      const paths = ['carts', 'users', 'materials', 'toppings', 'menu', 'expenses', 'deletedLogs', 'shiftClosings'];
+      paths.forEach((key) => {
+        onValue(ref(db, `pos/${key}`), (snap) => {
+          const val = snap.val();
+          if (val) {
+            state[key] = Array.isArray(val) ? val : Object.values(val);
+            saveLocal();
+            render();
+          } else {
+            set(ref(db, `pos/${key}`), state[key]);
+          }
+        });
+      });
+
+      onValue(ref(db, 'pos/orders'), (snap) => {
+        const val = snap.val();
+        if (val) {
+          state.orders = Object.values(val).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+          saveLocal();
+          render();
+        }
+      });
+    }
+
+    function fmt(n) {
+      return Math.round(Number(n) || 0).toLocaleString('vi-VN') + 'đ';
+    }
+
+    function todayISO() {
+      return new Date().toISOString().slice(0, 10);
+    }
+
+    function getDishCost(dish) {
+      if (dish.manualCost !== null && dish.manualCost !== '' && !Number.isNaN(Number(dish.manualCost))) {
+        return Number(dish.manualCost);
+      }
+      return (dish.recipe || []).reduce((sum, r) => {
+        const mat = state.materials.find(m => m.id === r.materialId);
+        return sum + (mat ? mat.unitCost * r.qty : 0);
+      }, 0);
+    }
+
+    function getTodaySummaryByCart(cartId) {
+      const todayStr = todayISO();
+      const todayOrders = state.orders.filter(o => {
+        const orderDate = (o.createdAt || '').slice(0, 10);
+        const matchCart = cartId === 'all' ? true : o.cartId === cartId;
+        return orderDate === todayStr && matchCart && !o.deleted;
+      });
+
+      let cashTotal = 0;
+      let transferTotal = 0;
+      let totalCost = 0;
+      let totalCups = 0;
+
+      todayOrders.forEach(o => {
+        if (o.paymentMethod === 'cash') cashTotal += o.finalTotal;
+        else transferTotal += o.finalTotal;
+        totalCost += o.totalCost || 0;
+        totalCups += (o.items || []).reduce((sum, it) => sum + (it.qty || 1), 0);
+      });
+
+      return {
+        totalRevenue: cashTotal + transferTotal,
+        cashTotal,
+        transferTotal,
+        totalCost,
+        grossProfit: (cashTotal + transferTotal) - totalCost,
+        totalCups,
+        orderCount: todayOrders.length
+      };
+    }
+
+    function renderTodayRevenueBanner(user, selectedCartId) {
+      const targetCart = user.role === 'admin' ? selectedCartId : user.cartId;
+      const s = getTodaySummaryByCart(targetCart);
+      const isOwner = user.role === 'admin';
+      const cartLabel = targetCart === 'all'
+        ? 'Tất cả xe'
+        : (state.carts.find(c => c.id === targetCart)?.name || targetCart);
+
+      return `
+        <div class="mb-3">
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-xs font-semibold text-slate-600">Doanh thu hôm nay (${cartLabel})</span>
+            <span class="text-[11px] text-slate-400">${s.orderCount} đơn • ${s.totalCups} ly</span>
+          </div>
+          <div class="grid grid-cols-3 gap-2">
+            <div class="bg-blue-50 border border-blue-200 rounded-xl p-2.5">
+              <div class="text-[11px] text-blue-700 font-medium">Tổng hôm nay</div>
+              <div class="text-sm font-extrabold text-blue-950">${fmt(s.totalRevenue)}</div>
+            </div>
+            <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5">
+              <div class="text-[11px] text-emerald-700 font-medium">Tiền mặt</div>
+              <div class="text-sm font-extrabold text-emerald-950">${fmt(s.cashTotal)}</div>
+            </div>
+            <div class="bg-violet-50 border border-violet-200 rounded-xl p-2.5">
+              <div class="text-[11px] text-violet-700 font-medium">Chuyển khoản</div>
+              <div class="text-sm font-extrabold text-violet-950">${fmt(s.transferTotal)}</div>
+            </div>
+          </div>
+          ${isOwner ? `
+            <div class="grid grid-cols-2 gap-2 mt-2">
+              <div class="bg-amber-50 border border-amber-200 rounded-xl p-2.5">
+                <div class="text-[11px] text-amber-700 font-medium">Giá vốn (Cost)</div>
+                <div class="text-sm font-bold text-amber-950">${fmt(s.totalCost)}</div>
+              </div>
+              <div class="bg-teal-50 border border-teal-200 rounded-xl p-2.5">
+                <div class="text-[11px] text-teal-700 font-medium">Lãi gộp (Chủ xem)</div>
+                <div class="text-sm font-bold text-teal-950">${fmt(s.grossProfit)}</div>
+              </div>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }
+
+    async function deductStockSafe(matIndex, cartId, qtyToDeduct) {
+      const mat = state.materials[matIndex];
+      if (!mat) return;
+      mat.cartStock = mat.cartStock || {};
+      mat.cartStock[cartId] = (Number(mat.cartStock[cartId]) || 0) - qtyToDeduct;
+
+      if (db) {
+        await runTransaction(ref(db, `pos/materials/${matIndex}/cartStock/${cartId}`), (cur) => {
+          return (Number(cur) || 0) - qtyToDeduct;
+        });
+      }
+    }
+
+    window.posActions = {
+      loginQuick(userId) {
+        const u = state.users.find(x => x.id === userId);
+        if (!u) return;
+        state.currentUser = u;
+        state.selectedCartId = u.role === 'admin' ? 'all' : u.cartId;
+        state.activeTab = 'pos';
+        saveLocal();
+        render();
+      },
+      loginForm(e) {
+        e.preventDefault();
+        const phone = document.getElementById('loginPhone').value.trim();
+        const pass = document.getElementById('loginPass').value.trim();
+        const u = state.users.find(x => x.phone === phone && x.password === pass);
+        if (!u) return alert('Sai SĐT hoặc mật khẩu!');
+        state.currentUser = u;
+        state.selectedCartId = u.role === 'admin' ? 'all' : u.cartId;
+        state.activeTab = 'pos';
+        saveLocal();
+        render();
+      },
+      logout() {
+        state.currentUser = null;
+        saveLocal();
+        render();
+      },
+      setTab(tab) {
+        state.activeTab = tab;
+        render();
+      },
+      setCart(val) {
+        state.selectedCartId = val;
+        saveLocal();
+        render();
+      },
+      setSearch(val) {
+        state.searchQuery = val;
+        render();
+      },
+      openDishModal(dishId) {
+        const dish = state.menu.find(d => d.id === dishId);
+        if (!dish) return;
+        state.modalOrderItem = { dishId, qty: 1, selectedToppings: [] };
+        render();
+      },
+      closeModal() {
+        state.modalOrderItem = null;
+        render();
+      },
+      toggleTopping(topId) {
+        if (!state.modalOrderItem) return;
+        const arr = state.modalOrderItem.selectedToppings;
+        const idx = arr.indexOf(topId);
+        if (idx >= 0) arr.splice(idx, 1);
+        else arr.push(topId);
+        render();
+      },
+      stepQty(delta) {
+        if (!state.modalOrderItem) return;
+        state.modalOrderItem.qty = Math.max(1, state.modalOrderItem.qty + delta);
+        render();
+      },
+      addModalItemToCart() {
+        const m = state.modalOrderItem;
+        if (!m) return;
+        const dish = state.menu.find(d => d.id === m.dishId);
+        const tops = (m.selectedToppings || []).map(id => state.toppings.find(t => t.id === id)).filter(Boolean);
+        const unitPrice = dish.price + tops.reduce((s, t) => s + t.price, 0);
+        const unitCost = getDishCost(dish) + tops.reduce((s, t) => s + (t.cost || 0), 0);
+
+        state.cart.push({
+          uid: Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+          dishId: dish.id,
+          name: dish.name,
+          qty: m.qty,
+          unitPrice,
+          unitCost,
+          toppingIds: tops.map(t => t.id),
+          toppingNames: tops.map(t => t.name)
+        });
+        state.modalOrderItem = null;
+        saveLocal();
+        render();
+      },
+      removeCartItem(idx) {
+        state.cart.splice(idx, 1);
+        saveLocal();
+        render();
+      },
+      clearCart() {
+        state.cart = [];
+        saveLocal();
+        render();
+      },
+      setDiscount(v) { state.discount = v; render(); },
+      setSurcharge(v) { state.surcharge = v; render(); },
+      setPriceNote(v) { state.priceNote = v; },
+      setPayment(v) { state.paymentMethod = v; render(); },
+      async checkoutOrder() {
+        if (!state.cart.length) return alert('Chưa có món trong bill!');
+        const u = state.currentUser;
+        const cartId = u.role === 'admin'
+          ? (state.selectedCartId === 'all' ? state.carts[0].id : state.selectedCartId)
+          : u.cartId;
+
+        const subtotal = state.cart.reduce((s, it) => s + it.unitPrice * it.qty, 0);
+        const totalCost = state.cart.reduce((s, it) => s + it.unitCost * it.qty, 0);
+        const discount = Number(state.discount) || 0;
+        const surcharge = Number(state.surcharge) || 0;
+        const finalTotal = Math.max(0, subtotal - discount + surcharge);
+
+        const orderId = 'ORD-' + Date.now().toString().slice(-6);
+        const order = {
+          id: orderId,
+          cartId,
+          staffName: u.name,
+          createdAt: new Date().toISOString(),
+          items: structuredClone(state.cart),
+          subtotal,
+          discount,
+          surcharge,
+          priceNote: state.priceNote || '',
+          finalTotal,
+          totalCost,
+          paymentMethod: state.paymentMethod,
+          deleted: false
+        };
+
+        for (const item of state.cart) {
+          const dish = state.menu.find(d => d.id === item.dishId);
+          if (dish) {
+            for (const r of (dish.recipe || [])) {
+              const matIdx = state.materials.findIndex(m => m.id === r.materialId);
+              if (matIdx >= 0) await deductStockSafe(matIdx, cartId, r.qty * item.qty);
+            }
+          }
+          for (const tId of (item.toppingIds || [])) {
+            const top = state.toppings.find(t => t.id === tId);
+            if (top) {
+              for (const r of (top.recipe || [])) {
+                const matIdx = state.materials.findIndex(m => m.id === r.materialId);
+                if (matIdx >= 0) await deductStockSafe(matIdx, cartId, r.qty * item.qty);
+              }
+            }
+          }
+        }
+
+        state.orders.unshift(order);
+        state.cart = [];
+        state.discount = 0;
+        state.surcharge = 0;
+        state.priceNote = '';
+        saveLocal();
+
+        if (db) {
+          await set(ref(db, `pos/orders/${order.id}`), order);
+        }
+
+        alert('Đã thanh toán & đồng bộ!');
+        render();
+      },
+      async deleteOrder(orderId) {
+        const u = state.currentUser;
+        if (u.role === 'staff') return alert('Nhân viên không có quyền xóa đơn!');
+        const reason = prompt('Nhập lý do xóa đơn (bắt buộc):');
+        if (!reason || !reason.trim()) return alert('Cần nhập lý do xóa!');
+        const ord = state.orders.find(o => o.id === orderId);
+        if (!ord || ord.deleted) return;
+        ord.deleted = true;
+        state.deletedLogs.unshift({
+          id: 'DEL-' + Date.now().toString().slice(-5),
+          orderId: ord.id,
+          cartId: ord.cartId,
+          amount: ord.finalTotal,
+          deletedBy: u.name,
+          reason: reason.trim(),
+          at: new Date().toISOString()
+        });
+        saveLocal();
+        if (db) {
+          await set(ref(db, `pos/orders/${ord.id}/deleted`), true);
+          await set(ref(db, 'pos/deletedLogs'), state.deletedLogs);
+        }
+        render();
+      },
+      async submitShiftClosing(e) {
+        e.preventDefault();
+        const u = state.currentUser;
+        const cartId = u.role === 'admin'
+          ? (state.selectedCartId === 'all' ? state.carts[0].id : state.selectedCartId)
+          : u.cartId;
+        const s = getTodaySummaryByCart(cartId);
+        const actualCash = Number(document.getElementById('actualCash').value) || 0;
+        const actualTransfer = Number(document.getElementById('actualTransfer').value) || 0;
+        const cashDiff = actualCash - s.cashTotal;
+        const transferDiff = actualTransfer - s.transferTotal;
+
+        state.shiftClosings.unshift({
+          id: 'SHIFT-' + Date.now().toString().slice(-5),
+          date: todayISO(),
+          cartId,
+          staffName: u.name,
+          expectedCash: s.cashTotal,
+          actualCash,
+          cashDiff,
+          expectedTransfer: s.transferTotal,
+          actualTransfer,
+          transferDiff,
+          at: new Date().toISOString()
+        });
+        await syncSharedCatalog();
+        alert(`Đã chốt ca! Lệch tiền mặt: ${cashDiff >= 0 ? '+' : ''}${fmt(cashDiff)}`);
+        render();
+      },
+      async transferStock(e) {
+        e.preventDefault();
+        const matId = document.getElementById('trMatId').value;
+        const cartId = document.getElementById('trCartId').value;
+        const qty = Number(document.getElementById('trQty').value) || 0;
+        const mat = state.materials.find(m => m.id === matId);
+        if (!mat || qty <= 0) return;
+        if (mat.mainStock < qty) return alert('Kho tổng không đủ!');
+        mat.mainStock -= qty;
+        mat.cartStock[cartId] = (mat.cartStock[cartId] || 0) + qty;
+        await syncSharedCatalog();
+        render();
+      },
+      async addMaterial(e) {
+        e.preventDefault();
+        const name = document.getElementById('matName').value.trim();
+        const unit = document.getElementById('matUnit').value.trim() || 'g';
+        const totalPrice = Number(document.getElementById('matTotalPrice').value) || 0;
+        const qty = Number(document.getElementById('matQty').value) || 1;
+        if (!name || qty <= 0) return;
+        const cartStock = {};
+        state.carts.forEach(c => cartStock[c.id] = 0);
+        state.materials.push({
+          id: 'm-' + Date.now(),
+          name,
+          unit,
+          unitCost: totalPrice / qty,
+          mainStock: qty,
+          cartStock
+        });
+        await syncSharedCatalog();
+        render();
+      },
+      async addExpense(e) {
+        e.preventDefault();
+        const title = document.getElementById('expTitle').value.trim();
+        const amount = Number(document.getElementById('expAmount').value) || 0;
+        if (!title || amount <= 0) return;
+        state.expenses.unshift({ id: 'EXP-' + Date.now().toString().slice(-5), date: todayISO(), title, amount });
+        await syncSharedCatalog();
+        render();
+      },
+      async addDish(e) {
+        e.preventDefault();
+        const name = document.getElementById('dishName').value.trim();
+        const price = Number(document.getElementById('dishPrice').value) || 0;
+        const costRaw = document.getElementById('dishCost').value.trim();
+        const matId = document.getElementById('dishMatId').value;
+        const matQty = Number(document.getElementById('dishMatQty').value) || 0;
+        if (!name || price <= 0) return;
+        state.menu.push({
+          id: 'p-' + Date.now(),
+          name,
+          price,
+          manualCost: costRaw === '' ? null : Number(costRaw),
+          recipe: matQty > 0 ? [{ materialId: matId, qty: matQty }] : []
+        });
+        await syncSharedCatalog();
+        render();
+      },
+      async addStaff(e) {
+        e.preventDefault();
+        const name = document.getElementById('stName').value.trim();
+        const phone = document.getElementById('stPhone').value.trim();
+        const password = document.getElementById('stPass').value.trim();
+        const role = document.getElementById('stRole').value;
+        const cartId = document.getElementById('stCart').value;
+        if (!name || !phone || !password) return;
+        state.users.push({ id: 'u-' + Date.now(), name, phone, password, role, cartId });
+        await syncSharedCatalog();
+        alert('Đã tạo tài khoản!');
+        render();
+      }
+    };
+
+    function render() {
+      const root = document.getElementById('app');
+      const u = state.currentUser;
+      const syncBadge = hasFirebase
+        ? `<span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-bold">4G Realtime</span>`
+        : `<span class="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 font-bold">Lưu tạm máy</span>`;
+
+      if (!u) {
+        root.innerHTML = `
+          <div class="p-6 flex-1 flex flex-col justify-center">
+            <div class="flex items-center gap-2 mb-1">
+              <h1 class="text-2xl font-black text-slate-900">Knote Coffee Cart POS</h1>
+              ${syncBadge}
+            </div>
+            <p class="text-sm text-slate-500 mb-5">Chạm nhanh 1 vai trò để test (mật khẩu mặc định: 123)</p>
+            <div class="grid grid-cols-3 gap-2 mb-6">
+              ${state.users.map(user => `
+                <button onclick="posActions.loginQuick('${user.id}')" class="p-3 rounded-xl border bg-white text-left shadow-sm">
+                  <div class="text-[11px] font-bold uppercase text-blue-600">${user.role}</div>
+                  <div class="text-xs font-semibold text-slate-800 mt-0.5">${user.name}</div>
+                </button>
+              `).join('')}
+            </div>
+            <form onsubmit="posActions.loginForm(event)" class="bg-white p-4 rounded-2xl border space-y-3">
+              <input id="loginPhone" placeholder="Số điện thoại" class="w-full border rounded-xl px-3 py-2.5 text-sm" required />
+              <input id="loginPass" type="password" placeholder="Mật khẩu" class="w-full border rounded-xl px-3 py-2.5 text-sm" required />
+              <button class="w-full bg-slate-900 text-white font-semibold py-2.5 rounded-xl text-sm">Đăng nhập</button>
+            </form>
+          </div>
+        `;
+        return;
+      }
+
+      const subtotal = state.cart.reduce((s, it) => s + it.unitPrice * it.qty, 0);
+      const finalTotal = Math.max(0, subtotal - (Number(state.discount) || 0) + (Number(state.surcharge) || 0));
+      const filteredMenu = state.menu.filter(d => d.name.toLowerCase().includes((state.searchQuery || '').toLowerCase()));
+
+      let bodyHtml = '';
+
+      if (state.activeTab === 'pos') {
+        bodyHtml = `
+          ${renderTodayRevenueBanner(u, state.selectedCartId)}
+          <input value="${state.searchQuery}" oninput="posActions.setSearch(this.value)" placeholder="Gõ tên món để tìm nhanh..." class="w-full border bg-white rounded-xl px-3.5 py-2.5 text-sm mb-3" />
+          <div class="grid grid-cols-2 gap-2.5 mb-4">
+            ${filteredMenu.map(d => `
+              <button onclick="posActions.openDishModal('${d.id}')" class="bg-white border rounded-2xl p-3 text-left shadow-sm">
+                <div class="font-bold text-sm text-slate-900">${d.name}</div>
+                <div class="text-blue-600 font-extrabold text-sm mt-1">${fmt(d.price)}</div>
+                ${u.role === 'admin' ? `<div class="text-[11px] text-slate-400 mt-0.5">Cost: ${fmt(getDishCost(d))}</div>` : ''}
+              </button>
+            `).join('')}
+          </div>
+          <div class="bg-white border rounded-2xl p-3.5 space-y-2.5">
+            <div class="font-bold text-sm flex justify-between">
+              <span>Bill hiện tại (${state.cart.reduce((s, i) => s + i.qty, 0)} ly)</span>
+              ${state.cart.length ? `<button onclick="posActions.clearCart()" class="text-xs text-rose-600">Xóa hết</button>` : ''}
+            </div>
+            ${state.cart.map((it, idx) => `
+              <div class="flex justify-between items-center text-xs border-b pb-1.5">
+                <div>
+                  <div class="font-semibold">${it.qty}x ${it.name}</div>
+                  ${it.toppingNames.length ? `<div class="text-slate-400">+ ${it.toppingNames.join(', ')}</div>` : ''}
+                </div>
+                <div class="flex items-center gap-2">
+                  <span class="font-bold">${fmt(it.unitPrice * it.qty)}</span>
+                  <button onclick="posActions.removeCartItem(${idx})" class="text-rose-500">✕</button>
+                </div>
+              </div>
+            `).join('') || `<div class="text-xs text-slate-400">Chạm món ở trên để thêm vào bill</div>`}
+            <div class="grid grid-cols-2 gap-2">
+              <div>
+                <label class="text-[11px] text-slate-500">Giảm giá (đ)</label>
+                <input type="number" value="${state.discount}" oninput="posActions.setDiscount(this.value)" class="w-full border rounded-lg px-2.5 py-1.5 text-sm" />
+              </div>
+              <div>
+                <label class="text-[11px] text-slate-500">Tăng giá (đ)</label>
+                <input type="number" value="${state.surcharge}" oninput="posActions.setSurcharge(this.value)" class="w-full border rounded-lg px-2.5 py-1.5 text-sm" />
+              </div>
+            </div>
+            <input value="${state.priceNote}" oninput="posActions.setPriceNote(this.value)" placeholder="Lý do giảm/tăng giá..." class="w-full border rounded-lg px-2.5 py-1.5 text-xs" />
+            <div class="grid grid-cols-2 gap-2">
+              <button onclick="posActions.setPayment('cash')" class="py-2 rounded-xl text-xs font-bold border ${state.paymentMethod==='cash' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white'}">Tiền mặt</button>
+              <button onclick="posActions.setPayment('transfer')" class="py-2 rounded-xl text-xs font-bold border ${state.paymentMethod==='transfer' ? 'bg-violet-600 text-white border-violet-600' : 'bg-white'}">Chuyển khoản</button>
+            </div>
+            <button onclick="posActions.checkoutOrder()" class="w-full bg-slate-900 text-white font-extrabold py-3 rounded-xl text-sm">Thanh toán ${fmt(finalTotal)}</button>
+          </div>
+        `;
+      } else if (state.activeTab === 'orders') {
+        const visibleOrders = state.orders.filter(o =>
+          u.role === 'admin' ? (state.selectedCartId === 'all' || o.cartId === state.selectedCartId) : o.cartId === u.cartId
+        );
+        bodyHtml = `
+          ${renderTodayRevenueBanner(u, state.selectedCartId)}
+          <div class="space-y-2 mb-4">
+            ${visibleOrders.map(o => `
+              <div class="bg-white border rounded-xl p-3 text-xs ${o.deleted ? 'opacity-50 line-through' : ''}">
+                <div class="flex justify-between font-bold">
+                  <span>${o.id} • ${o.paymentMethod === 'cash' ? 'Tiền mặt' : 'CK'}</span>
+                  <span>${fmt(o.finalTotal)}</span>
+                </div>
+                <div class="text-slate-500 mt-0.5">${o.items.map(i => `${i.qty}x ${i.name}`).join(', ')}</div>
+                <div class="flex justify-between items-center mt-1.5">
+                  <span class="text-slate-400">${o.staffName} • ${(o.createdAt||'').slice(11,16)}</span>
+                  ${(!o.deleted && u.role !== 'staff') ? `<button onclick="posActions.deleteOrder('${o.id}')" class="text-rose-600 font-semibold">Xóa món</button>` : ''}
+                </div>
+              </div>
+            `).join('') || `<div class="text-xs text-slate-400">Chưa có đơn nào</div>`}
+          </div>
+          ${u.role === 'admin' ? `
+            <div class="bg-rose-50 border border-rose-200 rounded-xl p-3">
+              <div class="font-bold text-xs text-rose-800 mb-1.5">Nhật ký xóa món (${state.deletedLogs.length})</div>
+              ${state.deletedLogs.map(l => `<div class="text-xs text-rose-900 border-b border-rose-100 py-1"><b>${l.orderId}</b> (${fmt(l.amount)}) — ${l.deletedBy}: "${l.reason}"</div>`).join('') || `<div class="text-xs text-rose-600">Chưa có</div>`}
+            </div>
+          ` : ''}
+        `;
+      } else if (state.activeTab === 'shift') {
+        const cartId = u.role === 'admin' ? (state.selectedCartId === 'all' ? state.carts[0].id : state.selectedCartId) : u.cartId;
+        const s = getTodaySummaryByCart(cartId);
+        const lastShift = state.shiftClosings[0];
+        bodyHtml = `
+          ${renderTodayRevenueBanner(u, state.selectedCartId)}
+          <form onsubmit="posActions.submitShiftClosing(event)" class="bg-white border rounded-2xl p-4 space-y-3 mb-4">
+            <div class="font-bold text-sm">Kết bill & Chốt ca hôm nay</div>
+            <div class="text-xs text-slate-500">Lý thuyết: Tiền mặt <b>${fmt(s.cashTotal)}</b> • CK <b>${fmt(s.transferTotal)}</b></div>
+            <input id="actualCash" type="number" value="${s.cashTotal}" class="w-full border rounded-xl px-3 py-2 text-sm" required />
+            <input id="actualTransfer" type="number" value="${s.transferTotal}" class="w-full border rounded-xl px-3 py-2 text-sm" required />
+            <button class="w-full bg-emerald-600 text-white font-bold py-2.5 rounded-xl text-sm">Xác nhận chốt ca</button>
+          </form>
+          ${lastShift ? `
+            <div class="bg-white border rounded-xl p-3 text-xs">
+              <div class="font-bold">Chốt ca gần nhất (${lastShift.staffName})</div>
+              <div>Tiền mặt: thực ${fmt(lastShift.actualCash)} / lý thuyết ${fmt(lastShift.expectedCash)} →
+                <b class="${lastShift.cashDiff < 0 ? 'text-rose-600' : lastShift.cashDiff > 0 ? 'text-amber-600' : 'text-emerald-600'}">
+                  ${lastShift.cashDiff < 0 ? 'Âm két ' : lastShift.cashDiff > 0 ? 'Dư ' : 'Khớp '}${fmt(Math.abs(lastShift.cashDiff))}
+                </b>
+              </div>
+            </div>
+          ` : ''}
+        `;
+      } else if (state.activeTab === 'stock') {
+        bodyHtml = `
+          <div class="bg-white border rounded-2xl p-3.5 mb-3 space-y-2 text-xs">
+            <div class="font-bold text-sm">Tồn kho tổng & Từng xe</div>
+            ${state.materials.map(m => `
+              <div class="border-b pb-2">
+                <div class="flex justify-between font-semibold"><span>${m.name}</span><span>Tổng: ${Math.round(m.mainStock)} ${m.unit}</span></div>
+                <div class="flex gap-3 text-slate-500 mt-0.5">
+                  ${state.carts.map(c => `<span>${c.name.split('—')[0].trim()}: <b>${Math.round((m.cartStock && m.cartStock[c.id]) || 0)}</b> ${m.unit}</span>`).join('')}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+          ${u.role === 'admin' ? `
+            <form onsubmit="posActions.transferStock(event)" class="bg-white border rounded-2xl p-3.5 space-y-2 mb-3">
+              <div class="font-bold text-sm">Giao nguyên liệu ra xe</div>
+              <select id="trMatId" class="w-full border rounded-xl px-3 py-2 text-xs">${state.materials.map(m => `<option value="${m.id}">${m.name} (${Math.round(m.mainStock)})</option>`).join('')}</select>
+              <div class="grid grid-cols-2 gap-2">
+                <select id="trCartId" class="border rounded-xl px-3 py-2 text-xs">${state.carts.map(c => `<option value="${c.id}">${c.name}</option>`).join('')}</select>
+                <input id="trQty" type="number" placeholder="Số lượng" class="border rounded-xl px-3 py-2 text-xs" required />
+              </div>
+              <button class="w-full bg-blue-600 text-white font-bold py-2 rounded-xl text-xs">Giao cho xe</button>
+            </form>
+            <form onsubmit="posActions.addMaterial(event)" class="bg-white border rounded-2xl p-3.5 space-y-2">
+              <div class="font-bold text-sm">Nhập mua nguyên liệu</div>
+              <input id="matName" placeholder="Tên nguyên liệu" class="w-full border rounded-xl px-3 py-2 text-xs" required />
+              <div class="grid grid-cols-3 gap-2">
+                <input id="matUnit" placeholder="g/ml" class="border rounded-xl px-2 py-2 text-xs" required />
+                <input id="matQty" type="number" placeholder="Tổng SL" class="border rounded-xl px-2 py-2 text-xs" required />
+                <input id="matTotalPrice" type="number" placeholder="Tổng tiền" class="border rounded-xl px-2 py-2 text-xs" required />
+              </div>
+              <button class="w-full bg-slate-900 text-white font-bold py-2 rounded-xl text-xs">Lưu kho tổng</button>
+            </form>
+          ` : ''}
+        `;
+      } else if (state.activeTab === 'admin') {
+        const fromDate = document.getElementById('fromDate')?.value || todayISO();
+        const toDate = document.getElementById('toDate')?.value || todayISO();
+        const rangeOrders = state.orders.filter(o => {
+          const d = (o.createdAt || '').slice(0, 10);
+          const okCart = state.selectedCartId === 'all' || o.cartId === state.selectedCartId;
+          return !o.deleted && okCart && d >= fromDate && d <= toDate;
+        });
+        const rev = rangeOrders.reduce((s, o) => s + o.finalTotal, 0);
+        const cost = rangeOrders.reduce((s, o) => s + (o.totalCost || 0), 0);
+        const expTotal = state.expenses.filter(e => e.date >= fromDate && e.date <= toDate).reduce((s, e) => s + e.amount, 0);
+        const gross = rev - cost;
+        const net = gross - expTotal;
+
+        bodyHtml = `
+          ${renderTodayRevenueBanner(u, state.selectedCartId)}
+          <div class="bg-white border rounded-2xl p-3.5 space-y-2.5 mb-3">
+            <div class="font-bold text-sm">Báo cáo khoảng ngày</div>
+            <div class="grid grid-cols-2 gap-2 text-xs">
+              <input id="fromDate" type="date" value="${fromDate}" onchange="render()" class="border rounded-lg px-2 py-1.5" />
+              <input id="toDate" type="date" value="${toDate}" onchange="render()" class="border rounded-lg px-2 py-1.5" />
+            </div>
+            <div class="grid grid-cols-2 gap-2 text-xs">
+              <div class="bg-slate-50 p-2.5 rounded-xl">Doanh thu: <b>${fmt(rev)}</b></div>
+              <div class="bg-slate-50 p-2.5 rounded-xl">Giá cost: <b>${fmt(cost)}</b></div>
+              <div class="bg-emerald-50 p-2.5 rounded-xl">Lãi gộp: <b>${fmt(gross)}</b></div>
+              <div class="bg-indigo-50 p-2.5 rounded-xl">Lãi ròng: <b>${fmt(net)}</b></div>
+            </div>
+          </div>
+          <form onsubmit="posActions.addExpense(event)" class="bg-white border rounded-2xl p-3.5 space-y-2 mb-3">
+            <div class="font-bold text-sm">Thêm chi phí vận hành</div>
+            <div class="grid grid-cols-2 gap-2">
+              <input id="expTitle" placeholder="VD: Tiền đá" class="border rounded-xl px-3 py-2 text-xs" required />
+              <input id="expAmount" type="number" placeholder="Số tiền" class="border rounded-xl px-3 py-2 text-xs" required />
+            </div>
+            <button class="w-full bg-amber-600 text-white font-bold py-2 rounded-xl text-xs">Ghi chi phí</button>
+          </form>
+          <form onsubmit="posActions.addDish(event)" class="bg-white border rounded-2xl p-3.5 space-y-2 mb-3">
+            <div class="font-bold text-sm">Thêm món Menu</div>
+            <input id="dishName" placeholder="Tên món" class="w-full border rounded-xl px-3 py-2 text-xs" required />
+            <div class="grid grid-cols-2 gap-2">
+              <input id="dishPrice" type="number" placeholder="Giá bán" class="border rounded-xl px-3 py-2 text-xs" required />
+              <input id="dishCost" type="number" placeholder="Cost (trống=tự tính)" class="border rounded-xl px-3 py-2 text-xs" />
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <select id="dishMatId" class="border rounded-xl px-2 py-2 text-xs">${state.materials.map(m => `<option value="${m.id}">${m.name}</option>`).join('')}</select>
+              <input id="dishMatQty" type="number" placeholder="Định lượng/ly" class="border rounded-xl px-3 py-2 text-xs" />
+            </div>
+            <button class="w-full bg-slate-900 text-white font-bold py-2 rounded-xl text-xs">Thêm món</button>
+          </form>
+          <form onsubmit="posActions.addStaff(event)" class="bg-white border rounded-2xl p-3.5 space-y-2">
+            <div class="font-bold text-sm">Thêm nhân viên / Quản lý</div>
+            <div class="grid grid-cols-2 gap-2">
+              <input id="stName" placeholder="Tên" class="border rounded-xl px-3 py-2 text-xs" required />
+              <input id="stPhone" placeholder="SĐT" class="border rounded-xl px-3 py-2 text-xs" required />
+            </div>
+            <div class="grid grid-cols-3 gap-2">
+              <input id="stPass" placeholder="Mật khẩu" class="border rounded-xl px-2 py-2 text-xs" required />
+              <select id="stRole" class="border rounded-xl px-2 py-2 text-xs"><option value="staff">Nhân viên</option><option value="manager">Quản lý</option></select>
+              <select id="stCart" class="border rounded-xl px-2 py-2 text-xs">${state.carts.map(c => `<option value="${c.id}">${c.name.split('—')[0].trim()}</option>`).join('')}</select>
+            </div>
+            <button class="w-full bg-blue-600 text-white font-bold py-2 rounded-xl text-xs">Tạo tài khoản</button>
+          </form>
+        `;
+      }
+
+      let modalHtml = '';
+      if (state.modalOrderItem) {
+        const dish = state.menu.find(d => d.id === state.modalOrderItem.dishId);
+        modalHtml = `
+          <div class="fixed inset-0 bg-black/50 flex items-end justify-center z-50">
+            <div class="bg-white w-full max-w-xl rounded-t-3xl p-4 space-y-3">
+              <div class="flex justify-between items-center">
+                <div class="font-bold text-base">${dish.name}</div>
+                <button onclick="posActions.closeModal()" class="text-slate-400 font-bold">✕</button>
+              </div>
+              <div class="flex flex-wrap gap-2">
+                ${state.toppings.map(t => {
+                  const active = state.modalOrderItem.selectedToppings.includes(t.id);
+                  return `<button onclick="posActions.toggleTopping('${t.id}')" class="px-3 py-1.5 rounded-xl text-xs border ${active ? 'bg-blue-600 text-white border-blue-600' : 'bg-slate-50'}">${t.name} +${fmt(t.price)}</button>`;
+                }).join('')}
+              </div>
+              <div class="flex items-center justify-between pt-2">
+                <div class="flex items-center gap-3">
+                  <button onclick="posActions.stepQty(-1)" class="w-9 h-9 rounded-full border font-bold">-</button>
+                  <span class="font-bold">${state.modalOrderItem.qty}</span>
+                  <button onclick="posActions.stepQty(1)" class="w-9 h-9 rounded-full border font-bold">+</button>
+                </div>
+                <button onclick="posActions.addModalItemToCart()" class="bg-slate-900 text-white font-bold px-5 py-2.5 rounded-xl text-sm">Thêm vào bill</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      root.innerHTML = `
+        <header class="sticky top-0 z-30 bg-white/95 backdrop-blur border-b px-4 py-2.5 flex items-center justify-between gap-2">
+          <div>
+            <div class="flex items-center gap-1.5">
+              <span class="text-xs font-extrabold text-slate-900">${u.name}</span>
+              ${syncBadge}
+            </div>
+            ${u.role === 'admin' ? `
+              <select onchange="posActions.setCart(this.value)" class="text-[11px] text-slate-600 bg-slate-100 rounded px-1.5 py-0.5 mt-0.5">
+                <option value="all" ${state.selectedCartId==='all'?'selected':''}>Tất cả xe</option>
+                ${state.carts.map(c => `<option value="${c.id}" ${state.selectedCartId===c.id?'selected':''}>${c.name}</option>`).join('')}
+              </select>
+            ` : `<div class="text-[11px] text-slate-400">${state.carts.find(c=>c.id===u.cartId)?.name || ''}</div>`}
+          </div>
+          <button onclick="posActions.logout()" class="text-xs font-semibold text-rose-600 bg-rose-50 px-2.5 py-1.5 rounded-lg">Thoát</button>
+        </header>
+        <main class="p-3.5 flex-1">${bodyHtml}</main>
+        <nav class="fixed bottom-0 left-0 right-0 max-w-xl mx-auto bg-white border-t grid ${u.role === 'admin' ? 'grid-cols-5' : 'grid-cols-4'} text-[11px] font-semibold">
+          <button onclick="posActions.setTab('pos')" class="py-2.5 ${state.activeTab==='pos'?'text-blue-600 bg-blue-50/60':'text-slate-500'}">Bán hàng</button>
+          <button onclick="posActions.setTab('orders')" class="py-2.5 ${state.activeTab==='orders'?'text-blue-600 bg-blue-50/60':'text-slate-500'}">Đơn & Hủy</button>
+          <button onclick="posActions.setTab('shift')" class="py-2.5 ${state.activeTab==='shift'?'text-blue-600 bg-blue-50/60':'text-slate-500'}">Chốt ca</button>
+          <button onclick="posActions.setTab('stock')" class="py-2.5 ${state.activeTab==='stock'?'text-blue-600 bg-blue-50/60':'text-slate-500'}">Kho</button>
+          ${u.role === 'admin' ? `<button onclick="posActions.setTab('admin')" class="py-2.5 ${state.activeTab==='admin'?'text-blue-600 bg-blue-50/60':'text-slate-500'}">Quản trị</button>` : ''}
+        </nav>
+        ${modalHtml}
+      `;
+    }
+
+    startRealtimeListeners();
+    render();
+  </script>
+</body>
+</html>
